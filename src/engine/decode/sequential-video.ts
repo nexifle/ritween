@@ -2,12 +2,14 @@ const MAX_FRAMES = 12;
 const MAX_BYTES = 96 * 2 ** 20;
 const READ_AHEAD = 8;
 
-/** Restricted to strictly increasing PTS; reordered tracks use random access. */
+/** Submit in decode order and retain a bounded window keyed by presentation time. */
 export class SequentialVideo {
   private decoder: VideoDecoder | null = null;
   private frames = new Map<number, VideoFrame>();
   private bytes = 0;
   private next = 0;
+  private start = -1;
+  private minimumPts = -Infinity;
   private lastTime = -Infinity;
   private failure: unknown;
   private ended = false;
@@ -15,7 +17,10 @@ export class SequentialVideo {
   private peakBytes = 0;
   private wake: (() => void) | null = null;
 
-  constructor(private readonly config: VideoDecoderConfig) {}
+  constructor(
+    private readonly config: VideoDecoderConfig,
+    private readonly reordered = false,
+  ) {}
 
   /** Engine-owned estimates only; excludes decoder internals and caller clones. */
   get usage() {
@@ -48,19 +53,23 @@ export class SequentialVideo {
     signal: AbortSignal,
   ): Promise<VideoFrame> {
     signal.throwIfAborted();
+    this.minimumPts = timestamp;
     if (
       !this.decoder ||
       time < this.lastTime ||
+      // A fresh reference seek may not see the same leading pictures as a warm decoder.
+      (this.reordered && start !== this.start) ||
       start > this.next ||
       (this.ended && !this.frames.has(timestamp))
     ) {
       this.dispose();
       this.failure = undefined;
       this.ended = false;
+      this.start = start;
       this.next = start;
       const decoder = new VideoDecoder({
         output: (frame) => {
-          if (this.decoder !== decoder) {
+          if (this.decoder !== decoder || frame.timestamp < this.minimumPts) {
             frame.close();
             return;
           }
@@ -89,7 +98,11 @@ export class SequentialVideo {
         },
       });
       this.decoder = decoder;
-      decoder.configure({ ...this.config, optimizeForLatency: true });
+      decoder.configure(
+        this.reordered
+          ? this.config
+          : { ...this.config, optimizeForLatency: true },
+      );
     }
     const decoder = this.decoder;
     const discard = () => {

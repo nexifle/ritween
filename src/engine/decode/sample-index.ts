@@ -17,16 +17,22 @@ export function createSampleIndex(samples: readonly Mp4Sample[]) {
     (minimum, { index }) => Math.min(minimum, index),
     Infinity,
   );
-  const lookup = (entries: typeof ordered, maximum: number[], time: number) => {
+  const upperBound = (
+    entries: typeof ordered,
+    time: number,
+    timestamp = (seconds: number) => seconds,
+  ) => {
     let low = 0;
     let high = entries.length;
     while (low < high) {
       const middle = low + Math.floor((high - low) / 2);
-      if (entries[middle].time <= time) low = middle + 1;
+      if (timestamp(entries[middle].time) <= time) low = middle + 1;
       else high = middle;
     }
-    return low ? maximum[low - 1] : -1;
+    return low;
   };
+  const lookup = (entries: typeof ordered, maximum: number[], time: number) =>
+    maximum[upperBound(entries, time) - 1] ?? -1;
   return {
     range(time: number) {
       const key = lookup(keys, keyMaximum, time);
@@ -35,6 +41,23 @@ export function createSampleIndex(samples: readonly Mp4Sample[]) {
         start,
         end: Math.max(start, lookup(ordered, sampleMaximum, time)),
       };
+    },
+    /** Match the latest eligible output of a decode of [start, end]. */
+    presentationAt(
+      target: number,
+      start: number,
+      end: number,
+      timestamp: (seconds: number) => number,
+      visible: (timestamp: number) => boolean,
+    ) {
+      for (let i = upperBound(ordered, target, timestamp) - 1; i >= 0; i--) {
+        if (sampleMaximum[i] < start) break;
+        const sample = ordered[i];
+        if (sample.index < start || sample.index > end) continue;
+        const pts = timestamp(sample.time);
+        if (visible(pts)) return pts;
+      }
+      return undefined;
     },
   };
 }

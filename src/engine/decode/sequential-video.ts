@@ -1,6 +1,8 @@
 const MAX_FRAMES = 12;
 const MAX_BYTES = 96 * 2 ** 20;
 const READ_AHEAD = 8;
+const REORDERED_READ_AHEAD = 24;
+const REORDERED_STALL_MS = 150;
 
 /** Submit in decode order and retain a bounded window keyed by presentation time. */
 export class SequentialVideo {
@@ -116,6 +118,8 @@ export class SequentialVideo {
     const abort = () => this.dispose();
     signal.addEventListener("abort", abort, { once: true });
     const deadline = performance.now() + 2000;
+    const readAhead = this.reordered ? REORDERED_READ_AHEAD : READ_AHEAD;
+    let stalledSince: number | undefined;
     try {
       discard();
       while (!this.frames.has(timestamp)) {
@@ -127,10 +131,11 @@ export class SequentialVideo {
         discard();
         if (
           this.next < count &&
-          this.next <= end + READ_AHEAD &&
+          this.next <= end + readAhead &&
           decoder.decodeQueueSize < 4 &&
           this.frames.size < MAX_FRAMES - 4
         ) {
+          stalledSince = undefined;
           const encoded = await chunk(this.next++);
           signal?.throwIfAborted();
           decoder.decode(encoded);
@@ -161,6 +166,16 @@ export class SequentialVideo {
           }
           continue;
         }
+        // A drained submission queue isn't proof of output: native decoding may
+        // still be in flight. Allow a grace period when no more input fits.
+        if (this.reordered && decoder.decodeQueueSize === 0) {
+          const now = performance.now();
+          stalledSince ??= now;
+          if (now - stalledSince >= REORDERED_STALL_MS)
+            throw Error(
+              "Sequential reordered video stalled at its read-ahead budget.",
+            );
+        } else stalledSince = undefined;
         await new Promise<void>((resolve) => {
           const timer = setTimeout(() => {
             this.wake = null;

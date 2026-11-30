@@ -125,6 +125,26 @@ ffmpeg(
   "pcm_f32le",
   `${media}/reference.wav`,
 );
+// Moving content with forced B-frame reordering across two closed GOPs.
+ffmpeg(
+  "-f",
+  "lavfi",
+  "-i",
+  "testsrc2=s=160x90:r=12:d=2",
+  "-c:v",
+  "libx264",
+  "-pix_fmt",
+  "yuv420p",
+  "-g",
+  "12",
+  "-bf",
+  "2",
+  "-x264-params",
+  "open-gop=0:b-adapt=0:scenecut=0",
+  "-moov_size",
+  "1048576",
+  `${media}/avc-reordered.mp4`,
+);
 await writeFile(
   `${directory}/manifest.ts`,
   `import { videoClip, type Project } from "ritween";
@@ -133,6 +153,7 @@ scenes: [videoClip({ id: "input", name: "Input", source: "manifest.ts", url: "/m
 `,
 );
 const range = process.env.RITWEEN_RANGE_MEDIA === "1";
+const reorderedOnly = process.env.RITWEEN_AVC_REORDER_ONLY === "1";
 const project = await resolveProject(directory, false, root);
 const server = await startServer({
   runtimeRoot: root,
@@ -176,8 +197,8 @@ try {
   }
   await page.screenshot({ path: `${directory}/studio.png` });
   const report = await page.evaluate(
-    async ({ root, range }) => {
-      const engine = `/@fs${root}src/engine`;
+    async ({ root, range, reorderedOnly }) => {
+      const engine = `/@fs/${root.replace(/^\//, "")}src/engine`;
       const { parseMp4, parseMp4Metadata } = await import(
         `${engine}/decode/formats/mp4.ts`
       );
@@ -204,7 +225,10 @@ try {
         throw Error(
           "Server did not initialize the requested media-loading mode",
         );
-      for (const name of ["avc1", "avc3", "hvc1", "hev1", "av01"]) {
+      const formats = reorderedOnly
+        ? []
+        : ["avc1", "avc3", "hvc1", "hev1", "av01"];
+      for (const name of formats) {
         const url = `/media/${name}.mp4`;
         const bytes = await (await fetch(url)).arrayBuffer();
         const input = parseMp4(bytes);
@@ -300,12 +324,108 @@ try {
         }
         results.push(result);
       }
-      return { range, results };
+      const reorderedUrl = "/media/avc-reordered.mp4";
+      const reorderedInput = parseMp4(
+        await (await fetch(reorderedUrl)).arrayBuffer(),
+      ).tracks.find((track) => track.kind === "video");
+      if (
+        !reorderedInput.samples.some(
+          (sample, i, samples) =>
+            i > 0 && sample.timestamp < samples[i - 1].timestamp,
+        )
+      )
+        throw Error("Expected reordered H.264 fixture");
+      const canvas = new OffscreenCanvas(24, 14);
+      const ctx = canvas.getContext("2d", { willReadFrequently: true });
+      const reorderedModes = [];
+      const { decode, flush } = VideoDecoder.prototype;
+      const probe = VideoDecoder.isConfigSupported;
+      const previousSequential = globalThis.__ritweenSequentialVideo;
+      try {
+        for (const sequential of [false, true]) {
+          globalThis.__ritweenSequentialVideo = sequential;
+          const counts = { decodes: 0, flushes: 0, probes: 0 };
+          VideoDecoder.prototype.decode = function (chunk) {
+            counts.decodes++;
+            return decode.call(this, chunk);
+          };
+          VideoDecoder.prototype.flush = function () {
+            counts.flushes++;
+            return flush.call(this);
+          };
+          const transient = Error("transient support probe failure");
+          VideoDecoder.isConfigSupported = function (config) {
+            counts.probes++;
+            if (sequential && counts.probes === 1)
+              return Promise.reject(transient);
+            return probe.call(this, config);
+          };
+          const video = await openVideo(reorderedUrl);
+          const frames = [];
+          try {
+            if (sequential) {
+              const error = await video.frameAt(0).then(
+                (frame) => {
+                  frame.close();
+                },
+                (reason) => reason,
+              );
+              if (error !== transient)
+                throw Error(
+                  `Expected the first support probe to reject: ${error}`,
+                );
+            }
+            const times = Array.from({ length: 48 }, (_, i) => i / 24);
+            times.push(2, 0.45, 0.45, 1.45, 1.05, 0);
+            for (const time of times) {
+              const frame = await video.frameAt(time).catch((error) => {
+                throw Error(
+                  `reordered AVC, sequential=${sequential}, time=${time}: ${error}`,
+                );
+              });
+              try {
+                ctx.drawImage(frame, 0, 0, canvas.width, canvas.height);
+                frames.push({
+                  timestamp: frame.timestamp,
+                  pixels: Array.from(
+                    ctx.getImageData(0, 0, canvas.width, canvas.height).data,
+                  ),
+                });
+              } finally {
+                frame.close();
+              }
+            }
+          } finally {
+            video.dispose();
+          }
+          reorderedModes.push({ sequential, counts, frames });
+        }
+      } finally {
+        globalThis.__ritweenSequentialVideo = previousSequential;
+        VideoDecoder.prototype.decode = decode;
+        VideoDecoder.prototype.flush = flush;
+        VideoDecoder.isConfigSupported = probe;
+      }
+      return { range, results, reorderedModes };
     },
-    { root, range },
+    { root, range, reorderedOnly },
   );
   assert.deepEqual(errors, []);
   report.rangeReads = rangeReads;
+  const [random, sequential] = report.reorderedModes;
+  assert.deepEqual(sequential.frames, random.frames);
+  assert.ok(sequential.counts.decodes < random.counts.decodes / 2);
+  assert.ok(sequential.counts.flushes < random.counts.flushes / 2);
+  assert.equal(random.counts.probes, 1);
+  assert.equal(sequential.counts.probes, 2); // one rejection, one cached result
+  if (range)
+    assert.ok(
+      rangeReads.some((read) => read.path === "/media/avc-reordered.mp4"),
+    );
+  report.reorderedModes = report.reorderedModes.map(({ frames, ...mode }) => ({
+    ...mode,
+    frames: frames.length,
+  }));
   for (const result of report.results) {
     assert.equal(result.samples, 24);
     if (["avc1", "hvc1", "av01"].includes(result.name)) {
@@ -352,6 +472,7 @@ try {
       {
         directory,
         range,
+        reorderedModes: report.reorderedModes,
         results: report.results.map(({ name, codec, supported, audio }) => ({
           name,
           codec,

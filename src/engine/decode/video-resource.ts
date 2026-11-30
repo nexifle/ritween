@@ -308,7 +308,12 @@ export async function openVideo(
             `Video GOP exceeds the ${MAX_GOP_SAMPLES}-sample seek limit.`,
           );
         const support = await waitFor(
-          (supportProbe ??= VideoDecoder.isConfigSupported(config)),
+          (supportProbe ??= VideoDecoder.isConfigSupported(config).catch(
+            (error) => {
+              supportProbe = undefined;
+              throw error;
+            },
+          )),
           decodeSignal,
         );
         decodeSignal.throwIfAborted();

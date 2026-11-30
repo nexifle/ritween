@@ -353,13 +353,28 @@ try {
             counts.flushes++;
             return flush.call(this);
           };
+          const transient = Error("transient support probe failure");
           VideoDecoder.isConfigSupported = function (config) {
             counts.probes++;
+            if (sequential && counts.probes === 1)
+              return Promise.reject(transient);
             return probe.call(this, config);
           };
           const video = await openVideo(reorderedUrl);
           const frames = [];
           try {
+            if (sequential) {
+              const error = await video.frameAt(0).then(
+                (frame) => {
+                  frame.close();
+                },
+                (reason) => reason,
+              );
+              if (error !== transient)
+                throw Error(
+                  `Expected the first support probe to reject: ${error}`,
+                );
+            }
             const times = Array.from({ length: 48 }, (_, i) => i / 24);
             times.push(2, 0.45, 0.45, 1.45, 1.05, 0);
             for (const time of times) {
@@ -401,7 +416,8 @@ try {
   assert.deepEqual(sequential.frames, random.frames);
   assert.ok(sequential.counts.decodes < random.counts.decodes / 2);
   assert.ok(sequential.counts.flushes < random.counts.flushes / 2);
-  assert.equal(sequential.counts.probes, 1);
+  assert.equal(random.counts.probes, 1);
+  assert.equal(sequential.counts.probes, 2); // one rejection, one cached result
   if (range)
     assert.ok(
       rangeReads.some((read) => read.path === "/media/avc-reordered.mp4"),

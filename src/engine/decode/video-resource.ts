@@ -195,9 +195,17 @@ export async function openVideo(
     track.presentationEnd,
     "presentation end",
   );
+  const sampleTimestamp = (seconds: number) =>
+    timestampUs(seconds, "sample timestamp");
   const visibleFrameDurations = new Map<number, number>();
+  const timestamps = new Set<number>();
+  let previousPts = -Infinity;
+  let reordered = false;
   for (const sample of track.samples) {
-    const pts = timestampUs(sample.timestamp, "sample timestamp");
+    const pts = sampleTimestamp(sample.timestamp);
+    reordered ||= pts <= previousPts;
+    previousPts = pts;
+    timestamps.add(pts);
     const duration = Math.max(
       1,
       timestampUs(sample.duration, "sample duration"),
@@ -213,18 +221,23 @@ export async function openVideo(
     )
       visibleFrameDurations.set(pts, duration);
   }
+  const config: VideoDecoderConfig = {
+    codec: track.codec,
+    codedWidth: width,
+    codedHeight: height,
+    ...(track.codec.startsWith("av01.")
+      ? {}
+      : { description: track.description.slice() }),
+  };
+  let supportProbe: Promise<VideoDecoderSupport> | undefined;
   let sequential: SequentialVideo | null = null;
-  // Internal opt-out supports reference comparisons; reordered/large tracks stay random-access.
+  // An output timestamp only identifies a single sample when there are no PTS ties.
   let sequentialEnabled =
     (globalThis as typeof globalThis & { __ritweenSequentialVideo?: boolean })
       .__ritweenSequentialVideo !== false &&
     width * height * 4 * 12 <= 96 * 2 ** 20 &&
-    track.samples.every(
-      (sample, i, samples) =>
-        i === 0 ||
-        timestampUs(sample.timestamp, "PTS") >
-          timestampUs(samples[i - 1].timestamp, "PTS"),
-    );
+    timestamps.size === track.samples.length &&
+    (!reordered || /^avc[13]\./.test(track.codec));
   let disposed = false;
   let currentFrame: VideoFrame | null = null;
   let activeController: AbortController | null = null;
@@ -294,16 +307,13 @@ export async function openVideo(
           throw Error(
             `Video GOP exceeds the ${MAX_GOP_SAMPLES}-sample seek limit.`,
           );
-        const config: VideoDecoderConfig = {
-          codec: track.codec,
-          codedWidth: width,
-          codedHeight: height,
-          ...(track.codec.startsWith("av01.")
-            ? {}
-            : { description: track.description.slice() }),
-        };
         const support = await waitFor(
-          VideoDecoder.isConfigSupported(config),
+          (supportProbe ??= VideoDecoder.isConfigSupported(config).catch(
+            (error) => {
+              supportProbe = undefined;
+              throw error;
+            },
+          )),
           decodeSignal,
         );
         decodeSignal.throwIfAborted();
@@ -312,15 +322,27 @@ export async function openVideo(
             `The browser cannot decode MP4 video codec ${track.codec}.`,
           );
 
-        if (sequentialEnabled) {
-          sequential ??= new SequentialVideo(support.config ?? config);
+        const expected = sequentialEnabled
+          ? index!.presentationAt(
+              targetTimestamp,
+              start,
+              end,
+              sampleTimestamp,
+              (pts) => visibleFrameDurations.has(pts),
+            )
+          : undefined;
+        if (expected !== undefined) {
+          sequential ??= new SequentialVideo(
+            support.config ?? config,
+            reordered,
+          );
           try {
             const frame = await sequential.read(
               targetTime,
               start,
               end,
               track.samples.length,
-              timestampUs(track.samples[end].timestamp, "sample timestamp"),
+              expected,
               async (i) => {
                 const sample = track.samples[i];
                 return new EncodedVideoChunk({

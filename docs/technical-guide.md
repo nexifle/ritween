@@ -118,6 +118,8 @@ settings in the source-controlled sidecar, independent of these preferences.
 
 Export evaluates frame `i` at `i / FPS`. VideoFrame timestamps are rounded microseconds with adjacent durations computed from the next timestamp. MP4 uses FPS as its timescale and one tick per video sample, giving exact duration. Video uses a two-second GOP and requests keyframes at scene cuts; Baseline AVC avoids reordered/B frames. Output timestamps are validated before muxing. Audio is a separate timeline: clips live on audio tracks, not inside scenes. Export renders the mix once with `OfflineAudioContext` at 48 kHz and encodes it as AAC. Preview plays the same clips through a lookahead of live nodes, from a user gesture, and does not wait for that offline render. Track mute is part of the exported mix. The preview volume is not. Export defaults to quality-mode VBR, with a target scaled by pixels and FPS (6 Mbps at Full HD 60 FPS; minimum 500 kbps). Targets are not file-size limits. The browser may copy GPU data internally; this implementation makes no zero-copy claim and performs no manual GPU readback for encoding.
 
+For imported H.264 with B-frames, forward requests can reuse a bounded video decoder. Samples are submitted in decode order; the requested frame is chosen by presentation time and respects the same edit window as random access. Reordered streams restart at seek-window keyframe changes or backward seeks and fall back to random access if the exact frame cannot be supplied within the decoder's limits. This does not change the output encoder configuration.
+
 See [AI Authoring Guide](../src/project/manifest.ts) to create a different video entirely through source files.
 
 ## Validation

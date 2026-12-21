@@ -30,6 +30,38 @@ test("indexed seek matches decode-order scanning with reordered and duplicate PT
   }
 });
 
+test("presentation lookup uses the seek window, rounded timestamps, and edit visibility", () => {
+  const timestamps = [0, 3, 1, 2, 6, 4, 5];
+  const index = createSampleIndex(
+    timestamps.map((timestamp, i) => ({
+      timestamp,
+      decodeTimestamp: i,
+      duration: 1,
+      offset: i,
+      size: 1,
+      key: i === 0 || i === 4,
+    })),
+  );
+  const pts = (time: number) => Math.round(time * 1_000_000);
+  const seek = (time: number, visible = (_pts: number) => true) => {
+    const { start, end } = index.range(time);
+    return index.presentationAt(pts(time), start, end, pts, visible);
+  };
+  assert.equal(seek(3), pts(3)); // decode window ends on PTS 2
+  assert.equal(seek(5), pts(5)); // later key is needed to decode leading pictures
+  assert.equal(
+    seek(6, (time) => time < pts(6)),
+    pts(5),
+  );
+  assert.equal(
+    seek(6, (time) => time < pts(4)),
+    undefined,
+  );
+  assert.equal(seek(3 - 0.0000001), pts(3)); // already inside the window
+  assert.equal(seek(6 - 0.0000001), pts(6));
+  assert.equal(seek(1 - 0.0000001), pts(0)); // rounded to 1, but outside the window
+});
+
 test("sample index rejects tracks without keyframes and supports large tracks", () => {
   assert.throws(() => createSampleIndex([]), /keyframe/);
   const samples = Array.from({ length: 150_000 }, (_, index) => ({

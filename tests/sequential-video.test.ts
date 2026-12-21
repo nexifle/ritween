@@ -69,6 +69,60 @@ test("sequential sessions reuse decoding, return owned clones, restart and close
   }
 });
 
+test("reordered decoding feeds delayed output but fails promptly at its read-ahead limit", async (t) => {
+  let submitted = 0;
+  let emitAt = 17;
+  class Stub {
+    state = "configured";
+    decodeQueueSize = 0;
+    constructor(readonly callbacks: VideoDecoderInit) {}
+    configure() {}
+    decode() {
+      if (++submitted !== emitAt) return;
+      const frame = {
+        timestamp: 0,
+        codedWidth: 2,
+        codedHeight: 2,
+        clone: () => frame,
+        close() {},
+      } as unknown as VideoFrame;
+      this.callbacks.output(frame);
+    }
+    close() {
+      this.state = "closed";
+    }
+  }
+  const original = globalThis.VideoDecoder;
+  globalThis.VideoDecoder = Stub as unknown as typeof VideoDecoder;
+  const session = new SequentialVideo({ codec: "avc1.640028" }, true);
+  const read = () =>
+    session.read(
+      0,
+      0,
+      0,
+      100,
+      0,
+      (i) => ({ timestamp: i }) as EncodedVideoChunk,
+      new AbortController().signal,
+    );
+  try {
+    (await read()).close();
+    assert.equal(submitted, 17);
+    session.dispose();
+    submitted = 0;
+    emitAt = Infinity;
+    let now = 0;
+    t.mock.method(performance, "now", () => (now += 20));
+    await assert.rejects(read(), /stalled at its read-ahead budget/);
+    assert.equal(submitted, 25);
+    assert.ok(now < 2000);
+    assert.equal(session.usage.frames, 0);
+  } finally {
+    session.dispose();
+    globalThis.VideoDecoder = original;
+  }
+});
+
 test("abort interrupts an EOF flush even if the native promise never settles", async () => {
   const original = globalThis.VideoDecoder;
   let flushing!: () => void;
